@@ -1,0 +1,225 @@
+version: "3.9"
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  ARCHITECTURE DOCKER — E-Commerce NoSQL
+# ═══════════════════════════════════════════════════════════════════════════
+#  Services :
+#    - mongo1, mongo2, mongo3  →  Replica Set MongoDB (1 primary, 2 secondary)
+#    - mongo-init              →  Initialisation automatique du Replica Set
+#    - neo4j                   →  Base de données graphe
+#    - redis                   →  Cache / Streams (persistance AOF + RDB)
+#    - api                     →  FastAPI (Python)
+# ═══════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  MONGODB — Replica Set (3 nœuds)
+  # ─────────────────────────────────────────────────────────────────────────
+  mongo1:
+    image: mongo:7.0
+    container_name: mongo1
+    hostname: mongo1
+    restart: unless-stopped
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo1_data:/data/db
+      - mongo1_cfg:/data/configdb
+    networks:
+      - nosql_net
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping').ok", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mongo2:
+    image: mongo:7.0
+    container_name: mongo2
+    hostname: mongo2
+    restart: unless-stopped
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    ports:
+      - "27018:27017"
+    volumes:
+      - mongo2_data:/data/db
+      - mongo2_cfg:/data/configdb
+    networks:
+      - nosql_net
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping').ok", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mongo3:
+    image: mongo:7.0
+    container_name: mongo3
+    hostname: mongo3
+    restart: unless-stopped
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    ports:
+      - "27019:27017"
+    volumes:
+      - mongo3_data:/data/db
+      - mongo3_cfg:/data/configdb
+    networks:
+      - nosql_net
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping').ok", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── Initialisation du Replica Set ─────────────────────────────────────
+  mongo-init:
+    image: mongo:7.0
+    container_name: mongo-init
+    depends_on:
+      mongo1:
+        condition: service_healthy
+      mongo2:
+        condition: service_healthy
+      mongo3:
+        condition: service_healthy
+    networks:
+      - nosql_net
+    entrypoint: >
+      mongosh --host mongo1:27017 --eval "
+        try {
+          rs.status();
+          print('Replica Set déjà initialisé.');
+        } catch (e) {
+          print('Initialisation du Replica Set...');
+          rs.initiate({
+            _id: 'rs0',
+            members: [
+              { _id: 0, host: 'mongo1:27017', priority: 2 },
+              { _id: 1, host: 'mongo2:27017', priority: 1 },
+              { _id: 2, host: 'mongo3:27017', priority: 1 }
+            ]
+          });
+          print('Replica Set initialisé avec succès !');
+          sleep(3000);
+          rs.status();
+        }
+      "
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  NEO4J — Base de données Graphe
+  # ─────────────────────────────────────────────────────────────────────────
+  neo4j:
+    image: neo4j:5.20-community
+    container_name: neo4j
+    restart: unless-stopped
+    ports:
+      - "7474:7474"   # Interface web (Browser)
+      - "7687:7687"   # Bolt (driver Python)
+    environment:
+      NEO4J_AUTH: "neo4j/password123"
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_memory_heap_initial__size: "512m"
+      NEO4J_dbms_memory_heap_max__size: "1G"
+      NEO4J_dbms_memory_pagecache_size: "512m"
+      # Autoriser les requêtes APOC depuis scripts externes
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    networks:
+      - nosql_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  REDIS — Cache + Sorted Sets + Streams
+  #  Persistance : AOF (Append Only File) + RDB snapshot
+  # ─────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+        --appendonly yes
+        --appendfsync everysec
+        --save 900 1
+        --save 300 10
+        --save 60 10000
+        --maxmemory 512mb
+        --maxmemory-policy allkeys-lru
+        --loglevel notice
+    volumes:
+      - redis_data:/data
+    networks:
+      - nosql_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────────────────
+  #  API FastAPI
+  # ─────────────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ecommerce_api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      MONGO_URI:      "mongodb://mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0"
+      NEO4J_URI:      "bolt://neo4j:7687"
+      NEO4J_USER:     "neo4j"
+      NEO4J_PASSWORD: "password123"
+      REDIS_HOST:     "redis"
+      REDIS_PORT:     "6379"
+    depends_on:
+      mongo1:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    networks:
+      - nosql_net
+
+# ─────────────────────────────────────────────────────────────────────────
+#  VOLUMES persistants
+# ─────────────────────────────────────────────────────────────────────────
+volumes:
+  mongo1_data:
+  mongo1_cfg:
+  mongo2_data:
+  mongo2_cfg:
+  mongo3_data:
+  mongo3_cfg:
+  neo4j_data:
+  neo4j_logs:
+  neo4j_plugins:
+  redis_data:
+
+# ─────────────────────────────────────────────────────────────────────────
+#  RÉSEAU isolé
+# ─────────────────────────────────────────────────────────────────────────
+networks:
+  nosql_net:
+    driver: bridge
